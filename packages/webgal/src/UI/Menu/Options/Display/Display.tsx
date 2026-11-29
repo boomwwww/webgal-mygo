@@ -26,7 +26,10 @@ export function Display() {
     ? Math.min(userDataState.optionData.textboxFont, fontOptions.length - 1)
     : 0;
   // 画面方向：旧存档可能没有该字段，默认取第一个（自动）
-  const currentScreenRotationIndex = Math.max(0, screenRotationOptions.indexOf(userDataState.optionData.screenRotation));
+  const currentScreenRotationIndex = Math.max(
+    0,
+    screenRotationOptions.indexOf(userDataState.optionData.screenRotation),
+  );
 
   return (
     <div className={styles.Options_main_content_half}>

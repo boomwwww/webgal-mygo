@@ -5,10 +5,9 @@ interface IAudioContextWrapper {
   source: MediaElementAudioSourceNode | null;
   analyser: AnalyserNode | undefined;
   dataArray: Uint8Array | undefined;
-  audioLevelInterval: ReturnType<typeof setInterval>;
-  blinkTimerID: ReturnType<typeof setTimeout>;
+  audioLevelInterval: ReturnType<typeof setInterval> | undefined;
+  blinkTimerID: ReturnType<typeof setTimeout> | undefined;
   maxAudioLevel: number;
-  smoothedMouthValue: number;
 }
 
 // Initialize the object based on the interface
@@ -17,10 +16,9 @@ export const audioContextWrapper: IAudioContextWrapper = {
   source: null,
   analyser: undefined,
   dataArray: undefined,
-  audioLevelInterval: setInterval(() => {}, 0), // dummy interval
-  blinkTimerID: setTimeout(() => {}, 0), // dummy timeout
+  audioLevelInterval: undefined,
+  blinkTimerID: undefined,
   maxAudioLevel: 0,
-  smoothedMouthValue: 0,
 };
 
 export const ensureAudioContextReady = async (): Promise<boolean> => {
@@ -48,13 +46,14 @@ export const ensureAudioContextReady = async (): Promise<boolean> => {
 
 export const resetMaxAudioLevel = () => {
   audioContextWrapper.maxAudioLevel = 0;
-  audioContextWrapper.smoothedMouthValue = 0;
 };
 
-export const updateMaxAudioLevel = (audioLevel: number) => {
-  // Dynamic peak with exponential decay so the mouth keeps moving through a long vocal.
-  // A small floor avoids over-amplifying very quiet audio.
-  audioContextWrapper.maxAudioLevel = Math.max(audioLevel, audioContextWrapper.maxAudioLevel * 0.985, 15);
+export const updateThresholds = (audioLevel: number) => {
+  audioContextWrapper.maxAudioLevel = Math.max(audioLevel, audioContextWrapper.maxAudioLevel);
+  return {
+    OPEN_THRESHOLD: audioContextWrapper.maxAudioLevel * 0.75,
+    HALF_OPEN_THRESHOLD: audioContextWrapper.maxAudioLevel * 0.5,
+  };
 };
 
 export const performBlinkAnimation = (params: {
@@ -69,63 +68,60 @@ export const performBlinkAnimation = (params: {
     if (isBlinking || (params.animationEndTime && Date.now() > params.animationEndTime)) return;
     isBlinking = true;
     WebGAL.gameplay.pixiStage?.performBlinkAnimation(params.key, params.animationItem, 'closed', params.pos);
+    // 闭眼持续 200ms 后再睁眼，同步执行会看不到眨眼过程。
+    clearTimeout(audioContextWrapper.blinkTimerID);
     audioContextWrapper.blinkTimerID = setTimeout(() => {
       WebGAL.gameplay.pixiStage?.performBlinkAnimation(params.key, params.animationItem, 'open', params.pos);
       isBlinking = false;
       const nextBlinkTime = Math.random() * 300 + 3500;
+      // 随机间隔后开始下一次眨眼，避免连续无间隔地切换眼睛贴图。
+      clearTimeout(audioContextWrapper.blinkTimerID);
       audioContextWrapper.blinkTimerID = setTimeout(blink, nextBlinkTime);
     }, 200);
   }
+  clearTimeout(audioContextWrapper.blinkTimerID);
   blink();
 };
 
-// Extract speech energy from the low/mid frequency bins only.
-// Averaging every bin dilutes the signal with high-frequency noise.
-export const getAudioLevel = (
-  analyser: AnalyserNode,
-  dataArray: Uint8Array,
-  bufferLength: number,
-): number => {
+// Updated getAudioLevel function
+export const getAudioLevel = (analyser: AnalyserNode, dataArray: Uint8Array, bufferLength: number): number => {
   analyser.getByteFrequencyData(dataArray as any);
-  const usedBins = Math.max(8, Math.floor(bufferLength / 4));
   let sum = 0;
-  for (let i = 0; i < usedBins; i++) {
+  for (let i = 0; i < bufferLength; i++) {
     sum += dataArray[i];
   }
-  return sum / usedBins;
+  return sum / bufferLength;
 };
-
-// Below this level the vocal is treated as silence
-const NOISE_GATE = 4;
 
 export const performMouthAnimation = (params: {
   audioLevel: number;
+  OPEN_THRESHOLD: number;
+  HALF_OPEN_THRESHOLD: number;
+  currentMouthValue: number;
+  lerpSpeed: number;
   key: string;
   animationItem: any;
   pos: string;
 }) => {
-  const { audioLevel, key, animationItem, pos } = params;
+  const { audioLevel, OPEN_THRESHOLD, HALF_OPEN_THRESHOLD, currentMouthValue, lerpSpeed, key, animationItem, pos } =
+    params;
 
-  // Normalize with the dynamic peak (AGC) so quiet and loud voices both animate well.
-  // Silence is gated so the mouth stays closed.
-  const maxLevel = Math.max(audioContextWrapper.maxAudioLevel, 1);
-  const normalizedRaw = audioLevel <= NOISE_GATE ? 0 : Math.min(1, audioLevel / maxLevel);
-
-  // One-pole envelope: fast attack when opening, slower release when closing.
-  const ATTACK = 0.55;
-  const RELEASE = 0.3;
-  const alpha = normalizedRaw > audioContextWrapper.smoothedMouthValue ? ATTACK : RELEASE;
-  audioContextWrapper.smoothedMouthValue += (normalizedRaw - audioContextWrapper.smoothedMouthValue) * alpha;
-  const mouthValue = audioContextWrapper.smoothedMouthValue;
-
-  // Map to the 50-100 scale setModelMouthY expects, so the Live2D mouth param is continuous.
-  const mouthAudioLevel = 50 + mouthValue * 50;
-  WebGAL.gameplay.pixiStage?.setModelMouthY(key, mouthAudioLevel);
+  let targetValue;
+  if (audioLevel > OPEN_THRESHOLD) {
+    targetValue = 1; // open
+  } else if (audioLevel > HALF_OPEN_THRESHOLD) {
+    targetValue = 0.5; // half_open
+  } else {
+    targetValue = 0; // closed
+  }
+  // Lerp
+  const mouthValue = currentMouthValue + (targetValue - currentMouthValue) * lerpSpeed;
+  WebGAL.gameplay.pixiStage?.setModelMouthY(key, audioLevel);
 
   let mouthState;
   if (mouthValue > 0.75) {
     mouthState = 'open';
-  } else if (mouthValue > 0.5) {
+  } else if (mouthValue > 0.25) {
     mouthState = 'half_open';
   } else {
     mouthState = 'closed';

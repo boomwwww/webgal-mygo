@@ -9,6 +9,7 @@ import { Live2D, WebGAL } from '@/Core/WebGAL';
 import { baseBlinkParam, baseFocusParam, BlinkParam, FocusParam } from '@/Core/live2DCore';
 import { isIOS } from '@/Core/initializeScript';
 import { WebGALPixiContainer } from '@/Core/controller/stage/pixi/WebGALPixiContainer';
+import { addCharacterFigureImpl, updateCharacterFigureImpl } from '@/Core/controller/stage/pixi/characterFigure';
 import { addSpineBgImpl, addSpineFigureImpl } from '@/Core/controller/stage/pixi/spine';
 // import { SCREEN_CONSTANTS } from '@/Core/util/constants';
 import { logger } from '@/Core/util/logger';
@@ -17,6 +18,10 @@ import { cloneDeep, isEqual } from 'lodash';
 import * as PIXI from 'pixi.js';
 import { INSTALLED } from 'pixi.js';
 import { GifResource } from './GifResource';
+import { figureCash } from '@/Core/gameScripts/vocal/conentsCash';
+import { AssetManager } from './assets/AssetManager';
+import { acquireVideoTexture } from './assets/videoTexture';
+import { ResourceRequest } from './assets/resourceTypes';
 import { stageStateManager } from '@/Core/Modules/stage/stageStateManager';
 import { queryStageObjectReferenceBox, type QueryTargetReferenceBoxResult } from './referenceBox';
 import { assignPixiTransform } from './stageEffectTransform';
@@ -45,11 +50,24 @@ export interface IStageObject {
   // 相关的源 url
   sourceUrl: string;
   sourceExt: string;
-  sourceType: 'img' | 'live2d' | 'spine' | 'gif' | 'video' | 'stage';
+  sourceType: 'img' | 'live2d' | 'spine' | 'character' | 'gif' | 'video' | 'stage';
   spineAnimation?: string;
   /** 创建这个立绘时用的身份，见 syncPixiStageState 的 getFigureIdentity */
   figureIdentity?: string;
+  /** 创建组合角色时用的身份，见 characterFigure 的 getCharacterIdentity */
+  characterIdentity?: string;
+  /** 组合角色当前选用的资源键，见 resourceTypes 的 resourceKey */
+  characterResourceKey?: string;
+  /** 组合角色最新换装请求标识，异步完成后据此丢弃过期请求 */
+  characterRequestId?: string;
   isExiting?: boolean;
+  releaseInstance?: () => void;
+  /** 口型、眨眼各自最新的换图请求，旧请求完成时据此丢弃 */
+  textureRequests?: Partial<Record<'mouth' | 'blink', string>>;
+  /** Sprite 当前显示的口型眨眼图地址；未设置时显示的是 sourceUrl */
+  textureUrl?: string;
+  /** 差分混合进行中，口型眨眼暂不换图 */
+  isDiffBlending?: boolean;
 }
 
 export interface ILive2DRecord {
@@ -105,7 +123,7 @@ export default class PixiStage {
   public figureObjects = this.createReactiveList<IStageObject>([]);
   public stageWidth = WebGAL.stageWidth;
   public stageHeight = WebGAL.stageHeight;
-  public assetLoader = new PIXI.Loader();
+  public readonly assets = new AssetManager();
   public readonly backgroundContainer: PIXI.Container;
   public backgroundObjects = this.createReactiveList<IStageObject>([]);
   public mainStageObject: IStageObject;
@@ -117,9 +135,11 @@ export default class PixiStage {
    */
   public addSpineFigure = addSpineFigureImpl.bind(this);
   public addSpineBg = addSpineBgImpl.bind(this);
+  public addCharacterFigure = addCharacterFigureImpl.bind(this);
+  public updateCharacterFigure = updateCharacterFigureImpl.bind(this);
   // 注册到 Ticker 上的函数
   private stageAnimations = this.createReactiveList<IStageAnimationObject>([]);
-  private loadQueue: { url: string; callback: () => void; name?: string }[] = [];
+
   private live2dFigureRecorder: Array<ILive2DRecord> = [];
   // 存储当前口型值，用于在motion更新后重新应用
   private currentMouthValues: Map<string, number> = new Map();
@@ -131,13 +151,6 @@ export default class PixiStage {
   private isTickerUpdatePending = false;
   private referenceBoxWaiters = new Map<string, Set<() => void>>();
 
-  /**
-   * 暂时没用上，以后可能用
-   * @private
-   */
-  private MAX_TEX_COUNT = 10;
-
-  private figureCash: any;
   public constructor() {
     const app = new PIXI.Application({
       backgroundAlpha: 0,
@@ -201,13 +214,7 @@ export default class PixiStage {
       this.backgroundContainer,
     );
     this.currentApp = app;
-    // loader 防死
-    const reload = () => {
-      setTimeout(reload, 500);
-      this.callLoader();
-    };
-    reload();
-    this.initialize();
+    if (app.renderer instanceof PIXI.Renderer) this.assets.attach(app.renderer);
     this.requestRender();
   }
 
@@ -284,6 +291,10 @@ export default class PixiStage {
     this.removeAnimationByIndex(index);
   }
 
+  public hasAnimation(key: string): boolean {
+    return this.stageAnimations.some((animation) => animation.key === key);
+  }
+
   public removeAnimationByTargetKey(targetKey: string) {
     let index = this.stageAnimations.findIndex((e) => e.targetKey === targetKey);
     while (index !== -1) {
@@ -311,16 +322,7 @@ export default class PixiStage {
       closed: targetAnimation.mouthAnimation.close,
     };
 
-    // Load mouth texture (reuse if already loaded)
-    this.loadAsset(mouthTextureUrls[mouthState], () => {
-      const texture = this.assetLoader.resources[mouthTextureUrls[mouthState]].texture;
-      const sprite = currentFigure?.children?.[0] as PIXI.Sprite;
-      if (!texture || !sprite) {
-        return;
-      }
-      sprite.texture = texture;
-      this.requestRender();
-    });
+    this.swapFigureTexture(key, 'mouth', mouthTextureUrls[mouthState]);
   }
 
   // eslint-disable-next-line max-params
@@ -340,16 +342,43 @@ export default class PixiStage {
       closed: targetAnimation.blinkAnimation.close,
     };
 
-    // Load eye texture (reuse if already loaded)
-    this.loadAsset(blinkTextureUrls[blinkState], () => {
-      const texture = this.assetLoader.resources[blinkTextureUrls[blinkState]].texture;
-      const sprite = currentFigure?.children?.[0] as PIXI.Sprite;
-      if (!texture || !sprite) {
-        return;
-      }
-      sprite.texture = texture;
-      this.requestRender();
-    });
+    this.swapFigureTexture(key, 'blink', blinkTextureUrls[blinkState]);
+  }
+
+  /**
+   * 口型与眨眼各自只采用本通道最新一次请求；空路径表示未配置该差分，不发起加载。
+   * 差分优先：混合进行中不换图；语音等演出捕获的旧表情配置已被差分替换，同样丢弃。
+   */
+  private swapFigureTexture(key: string, channel: 'mouth' | 'blink', url: string) {
+    const object = this.getStageObjByKey(key);
+    if (!object || object.isExiting || object.sourceType !== 'img') return;
+    if (object.isDiffBlending || !url || url.endsWith('/')) return;
+    if (!this.isCurrentAssociatedTexture(key, url)) return;
+    const request = uuid();
+    object.textureRequests = { ...object.textureRequests, [channel]: request };
+    this.loadStageAsset(
+      object.uuid,
+      () => {
+        if (object.textureRequests?.[channel] !== request || object.isDiffBlending) return;
+        // 加载期间可能已换了差分，完成时再确认一次。
+        if (!this.isCurrentAssociatedTexture(key, url)) return;
+        const texture = this.assets.getReady<PIXI.Texture>({ url, kind: 'texture' });
+        const sprite = object.pixiContainer?.children?.[0] as PIXI.Sprite | undefined;
+        if (!texture || !sprite) return;
+        sprite.texture = texture;
+        object.textureUrl = url;
+        this.requestRender();
+      },
+      { url, kind: 'texture' },
+    );
+  }
+
+  /** 只接受已提交状态中该立绘当前的口型眨眼图 */
+  private isCurrentAssociatedTexture(key: string, url: string) {
+    const current = stageStateManager.getViewStageState().figureAssociatedAnimation.find((e) => e.targetId === key);
+    return (
+      !!current && [...Object.values(current.mouthAnimation), ...Object.values(current.blinkAnimation)].includes(url)
+    );
   }
 
   /**
@@ -358,8 +387,6 @@ export default class PixiStage {
    * @param url 背景图片url
    */
   public addBg(key: string, url: string) {
-    // const loader = this.assetLoader;
-    const loader = this.assetLoader;
     // 准备用于存放这个背景的 Container
     const thisBgContainer = new WebGALPixiContainer();
 
@@ -388,38 +415,28 @@ export default class PixiStage {
 
     // 完成图片加载后执行的函数
     const setup = () => {
-      // TODO：找一个更好的解法，现在的解法是无论是否复用原来的资源，都设置一个延时以让动画工作正常！
-
-      setTimeout(() => {
-        const texture = loader.resources?.[url]?.texture;
-        if (texture && this.getStageObjByUuid(bgUuid)) {
-          /**
-           * 重设大小
-           */
-          const bgSprite = new PIXI.Sprite(texture);
-          this.setContainerInitialPosition({
-            container: thisBgContainer,
-            childContainer: bgSprite,
-            originalWidth: texture.width,
-            originalHeight: texture.height,
-            position: 'bg',
-            isLive2DFigure: false,
-          });
-          this.requestRender();
-        }
-      }, 0);
+      // 对象已同步入表，资源就绪后直接挂载；动画由 commit 后的演出启动。
+      const texture = this.assets.getReady<PIXI.Texture>({ url, kind: 'texture' });
+      if (texture && this.getStageObjByUuid(bgUuid)) {
+        const bgSprite = new PIXI.Sprite(texture);
+        this.setContainerInitialPosition({
+          container: thisBgContainer,
+          childContainer: bgSprite,
+          originalWidth: texture.width,
+          originalHeight: texture.height,
+          position: 'bg',
+          isLive2DFigure: false,
+        });
+        if (texture.baseTexture.resource instanceof GifResource) texture.baseTexture.resource.play();
+        this.notifyTargetReferenceBoxChanged(key);
+        this.requestRender();
+      }
     };
 
     /**
      * 加载器部分
      */
-    this.cacheGC();
-    if (!loader.resources?.[url]?.texture) {
-      this.loadAsset(url, setup);
-    } else {
-      // 复用
-      setup();
-    }
+    this.loadStageAsset(bgUuid, setup);
   }
 
   /**
@@ -428,7 +445,6 @@ export default class PixiStage {
    * @param url 背景图片url
    */
   public addVideoBg(key: string, url: string) {
-    const loader = this.assetLoader;
     // 准备用于存放这个背景的 Container
     const thisBgContainer = new WebGALPixiContainer();
 
@@ -454,51 +470,42 @@ export default class PixiStage {
       sourceExt: this.getExtName(url),
     });
 
-    // 完成加载后执行的函数
     const setup = () => {
-      // TODO：找一个更好的解法，现在的解法是无论是否复用原来的资源，都设置一个延时以让动画工作正常！
-
-      setTimeout(() => {
-        console.debug('start loaded video: ' + url);
-        const video = document.createElement('video');
-        const videoResource = new PIXI.VideoResource(video);
-        videoResource.src = url;
-        videoResource.source.preload = 'auto';
-        videoResource.source.muted = true;
-        videoResource.source.loop = true;
-        videoResource.source.autoplay = true;
-        videoResource.source.src = url;
-        // @ts-ignore
-        const texture = PIXI.Texture.from(videoResource);
-        if (texture && this.getStageObjByUuid(bgUuid)) {
-          /**
-           * 重设大小
-           */
-          texture.baseTexture.resource.load().then(() => {
-            const bgSprite = new PIXI.Sprite(texture);
-            this.setContainerInitialPosition({
-              container: thisBgContainer,
-              childContainer: bgSprite,
-              originalWidth: videoResource.source.videoWidth,
-              originalHeight: videoResource.source.videoHeight,
-              position: 'bg',
-              isLive2DFigure: false,
-            });
+      const prepared = this.assets.getReady<PIXI.Texture>({ url, kind: 'texture' });
+      if (!prepared) return;
+      return acquireVideoTexture(prepared, url)
+        .then(async ({ texture, video, release }) => {
+          const object = this.getStageObjByUuid(bgUuid);
+          if (!object) {
+            release();
+            return;
+          }
+          object.releaseInstance = release;
+          await this.assets.prepare([texture]);
+          if (!this.getStageObjByUuid(bgUuid)) {
+            release();
+            return;
+          }
+          const bgSprite = new PIXI.Sprite(texture);
+          this.setContainerInitialPosition({
+            container: thisBgContainer,
+            childContainer: bgSprite,
+            originalWidth: video.videoWidth,
+            originalHeight: video.videoHeight,
+            position: 'bg',
+            isLive2DFigure: false,
           });
-        }
-      }, 0);
+          void video.play().catch((error) => logger.warn('视频背景播放失败', error));
+          this.notifyTargetReferenceBoxChanged(key);
+          this.requestRender();
+        })
+        .catch((error) => logger.warn(`视频背景加载失败：${url}`, error));
     };
 
     /**
      * 加载器部分
      */
-    this.cacheGC();
-    if (!loader.resources?.[url]?.texture) {
-      this.loadAsset(url, setup);
-    } else {
-      // 复用
-      setup();
-    }
+    this.loadStageAsset(bgUuid, setup);
   }
 
   /**
@@ -508,7 +515,6 @@ export default class PixiStage {
    * @param presetPosition
    */
   public addFigure(key: string, url: string, presetPosition: IFigurePosition = 'center') {
-    const loader = this.assetLoader;
     // 准备用于存放这个立绘的 Container
     const thisFigureContainer = new WebGALPixiContainer();
 
@@ -537,38 +543,28 @@ export default class PixiStage {
     });
     // 完成图片加载后执行的函数
     const setup = () => {
-      // TODO：找一个更好的解法，现在的解法是无论是否复用原来的资源，都设置一个延时以让动画工作正常！
-      setTimeout(() => {
-        const texture = loader.resources?.[url]?.texture;
-        if (texture && this.getStageObjByUuid(figureUuid)) {
-          /**
-           * 重设大小
-           */
-          const figureSprite = new PIXI.Sprite(texture);
-          this.setContainerInitialPosition({
-            container: thisFigureContainer,
-            childContainer: figureSprite,
-            originalWidth: texture.width,
-            originalHeight: texture.height,
-            position: presetPosition,
-            isLive2DFigure: false,
-          });
-          this.notifyTargetReferenceBoxChanged(key);
-          this.requestRender();
-        }
-      }, 0);
+      // 对象已同步入表，资源就绪后直接挂载；动画由 commit 后的演出启动。
+      const texture = this.assets.getReady<PIXI.Texture>({ url, kind: 'texture' });
+      if (texture && this.getStageObjByUuid(figureUuid)) {
+        const figureSprite = new PIXI.Sprite(texture);
+        this.setContainerInitialPosition({
+          container: thisFigureContainer,
+          childContainer: figureSprite,
+          originalWidth: texture.width,
+          originalHeight: texture.height,
+          position: presetPosition,
+          isLive2DFigure: false,
+        });
+        if (texture.baseTexture.resource instanceof GifResource) texture.baseTexture.resource.play();
+        this.notifyTargetReferenceBoxChanged(key);
+        this.requestRender();
+      }
     };
 
     /**
      * 加载器部分
      */
-    this.cacheGC();
-    if (!loader.resources?.[url]?.texture) {
-      this.loadAsset(url, setup);
-    } else {
-      // 复用
-      setup();
-    }
+    this.loadStageAsset(figureUuid, setup);
   }
 
   // 聚合模型
@@ -598,8 +594,10 @@ export default class PixiStage {
     });
 
     try {
-      const response = await fetch(jsonlPath);
-      const jsonlText = await response.text();
+      const jsonlRequest: ResourceRequest = { url: jsonlPath, kind: 'text' };
+      this.assets.retain(figureUuid, jsonlRequest);
+      const jsonlText = await this.assets.ensureReady<string>(jsonlRequest);
+      if (!this.getStageObjByUuid(figureUuid)) return;
       const lines = jsonlText.split('\n').filter(Boolean);
 
       // const paths: string[] = [];
@@ -648,8 +646,23 @@ export default class PixiStage {
 
       if (modelConfigs.length === 0) {
         console.warn('No valid paths in jsonl:', jsonlPath);
+        this.removeStageObjectByKey(key);
         return;
       }
+
+      const modelRequests: ResourceRequest[] = modelConfigs.map((config) => ({
+        url: config.path,
+        kind: 'live2d',
+      }));
+      modelRequests.forEach((request) => this.assets.retain(figureUuid, request));
+      await Promise.all(
+        modelRequests.map((request) =>
+          this.assets
+            .ensureReady(request)
+            .catch((error) => logger.warn(`JSONL 模型资源加载失败：${request.url}`, error)),
+        ),
+      );
+      if (!this.getStageObjByUuid(figureUuid)) return;
 
       const currentMotionFromState = stageStateManager.getViewStageState().live2dMotion.find((e) => e.target === key);
       let overrideBounds: [number, number, number, number] = currentMotionFromState?.overrideBounds ?? [0, 0, 0, 0];
@@ -672,6 +685,12 @@ export default class PixiStage {
       });
 
       if (!loadModelResults) return;
+      if (!this.getStageObjByUuid(figureUuid)) {
+        for (const result of loadModelResults) {
+          if (result.status === 'fulfilled') result.value?.destroy();
+        }
+        return;
+      }
 
       for (let i = 0; i < loadModelResults.length; i++) {
         const result = loadModelResults[i];
@@ -765,38 +784,39 @@ export default class PixiStage {
       sourceExt: this.getExtName(url),
     });
 
-    // 延迟一帧加载避免卡顿
-    setTimeout(() => {
-      const video = document.createElement('video');
-      video.src = url;
-      video.crossOrigin = 'anonymous';
-      video.muted = true;
-      video.loop = true;
-      video.autoplay = true;
-      video.playsInline = true;
-      video.preload = 'auto';
+    const setup = () => {
+      const prepared = this.assets.getReady<PIXI.Texture>({ url, kind: 'texture' });
+      if (!prepared) return;
+      return acquireVideoTexture(prepared, url)
+        .then(async ({ texture, video, release }) => {
+          const object = this.getStageObjByUuid(figureUuid);
+          if (!object) {
+            release();
+            return;
+          }
+          object.releaseInstance = release;
+          await this.assets.prepare([texture]);
+          if (!this.getStageObjByUuid(figureUuid)) {
+            release();
+            return;
+          }
+          const sprite = new PIXI.Sprite(texture);
+          this.setContainerInitialPosition({
+            container: thisFigureContainer,
+            childContainer: sprite,
+            originalWidth: video.videoWidth,
+            originalHeight: video.videoHeight,
+            position: presetPosition,
+            isLive2DFigure: false,
+          });
+          void video.play().catch((error) => logger.warn('视频立绘播放失败', error));
+          this.notifyTargetReferenceBoxChanged(key);
+          this.requestRender();
+        })
+        .catch((error) => logger.warn(`视频立绘加载失败：${url}`, error));
+    };
 
-      // 创建 PIXI texture
-      const texture = PIXI.Texture.from(video);
-      const sprite = new PIXI.Sprite(texture);
-
-      // 加载后获取原始宽高
-      video.onloadedmetadata = () => {
-        this.setContainerInitialPosition({
-          container: thisFigureContainer,
-          childContainer: sprite,
-          originalWidth: video.videoWidth,
-          originalHeight: video.videoHeight,
-          position: presetPosition,
-          isLive2DFigure: false,
-        });
-      };
-
-      // 错误处理
-      video.onerror = (e) => {
-        console.error('视频加载失败喵！', e);
-      };
-    }, 0);
+    this.loadStageAsset(figureUuid, setup);
   }
 
   /**
@@ -809,9 +829,8 @@ export default class PixiStage {
   public addWmdlFigure(key: string, url: string, presetPosition: IFigurePosition) {
     if (Live2D.isAvailable !== true) return;
     try {
-      this.figureCash.push(url);
+      figureCash.push(url);
 
-      const loader = this.assetLoader;
       // 准备用于存放这个立绘的 Container
       const thisFigureContainer = new WebGALPixiContainer();
       thisFigureContainer.sortableChildren = true;
@@ -840,11 +859,11 @@ export default class PixiStage {
       // eslint-disable-next-line @typescript-eslint/no-this-alias
       const instance = this;
 
-      const setup = (stage: PixiStage) => {
+      const setup = () => {
         if (thisFigureContainer && this.getStageObjByUuid(figureUuid)) {
           (async function () {
-            const response = await fetch(url);
-            const dataText = await response.text();
+            const dataText = instance.assets.getReady<string>({ url, kind: 'text' });
+            if (!dataText) return;
             const wmdlConfig: {
               modelRelativePath?: string;
               subModels?: Array<{
@@ -892,6 +911,19 @@ export default class PixiStage {
 
             const models: any[] = [];
             const wmdlBaseDir = url.substring(0, url.lastIndexOf('/') + 1);
+            const modelRequests: ResourceRequest[] = modelInfos.map((modelInfo) => ({
+              url: wmdlBaseDir + modelInfo.modelRelativePath,
+              kind: 'live2d',
+            }));
+            modelRequests.forEach((request) => instance.assets.retain(figureUuid, request));
+            await Promise.all(
+              modelRequests.map((request) =>
+                instance.assets
+                  .ensureReady(request)
+                  .catch((error) => logger.warn(`WMDL 模型资源加载失败：${request.url}`, error)),
+              ),
+            );
+            if (!instance.getStageObjByUuid(figureUuid)) return;
 
             const loadResult = await Promise.allSettled(
               modelInfos.map((modelInfo) =>
@@ -910,6 +942,12 @@ export default class PixiStage {
             });
 
             if (!loadResult) return;
+            if (!instance.getStageObjByUuid(figureUuid)) {
+              for (const result of loadResult) {
+                if (result.status === 'fulfilled') result.value?.destroy();
+              }
+              return;
+            }
 
             for (let i = 0; i < loadResult.length; i++) {
               const result = loadResult[i];
@@ -920,7 +958,7 @@ export default class PixiStage {
               const modelInfo = modelInfos[i];
               const model = result.value;
               model.zIndex = i;
-              stage.setContainerInitialPosition({
+              instance.setContainerInitialPosition({
                 container: thisFigureContainer,
                 childContainer: model,
                 originalWidth: model.width,
@@ -999,14 +1037,7 @@ export default class PixiStage {
       /**
        * 加载器部分
        */
-      const resourses = Object.keys(loader.resources);
-      this.cacheGC();
-      if (!resourses.includes(url)) {
-        this.loadAsset(url, () => setup(this));
-      } else {
-        // 复用
-        setup(this);
-      }
+      this.loadStageAsset(figureUuid, setup, { url, kind: 'text' });
     } catch (error) {
       console.error('Live2d Module err: ' + error);
       Live2D.isAvailable = false;
@@ -1019,14 +1050,9 @@ export default class PixiStage {
    */
   // eslint-disable-next-line max-params
   public addLive2dFigure(key: string, jsonPath: string, pos: IFigurePosition) {
-    if (Live2D.isAvailable !== true) return;
     try {
-      let stageWidth = this.stageWidth;
-      let stageHeight = this.stageHeight;
+      figureCash.push(jsonPath);
 
-      this.figureCash.push(jsonPath);
-
-      const loader = this.assetLoader;
       // 准备用于存放这个立绘的 Container
       const thisFigureContainer = new WebGALPixiContainer();
 
@@ -1054,9 +1080,11 @@ export default class PixiStage {
       // eslint-disable-next-line @typescript-eslint/no-this-alias
       const instance = this;
 
-      const setup = (stage: PixiStage) => {
+      const setup = () => {
         if (thisFigureContainer && this.getStageObjByUuid(figureUuid)) {
-          (async function () {
+          return (async function () {
+            await Live2D.ready;
+            if (!Live2D.isAvailable || !instance.getStageObjByUuid(figureUuid)) return;
             let overrideBounds: [number, number, number, number] = [0, 0, 0, 0];
             const mot = stageStateManager.getViewStageState().live2dMotion.find((e) => e.target === key);
             if (mot?.overrideBounds) {
@@ -1076,7 +1104,11 @@ export default class PixiStage {
             ]);
 
             models.forEach((model) => {
-              stage.setContainerInitialPosition({
+              if (!instance.getStageObjByUuid(figureUuid)) {
+                model.destroy();
+                return;
+              }
+              instance.setContainerInitialPosition({
                 container: thisFigureContainer,
                 childContainer: model,
                 originalWidth: model.width,
@@ -1140,25 +1172,18 @@ export default class PixiStage {
                 }
               });
               instance.notifyTargetReferenceBoxChanged(key);
+              instance.requestRender();
             });
-          })();
+          })().catch((error) => logger.warn(`Live2D 加载失败：${jsonPath}`, error));
         }
       };
 
       /**
        * 加载器部分
        */
-      const resourses = Object.keys(loader.resources);
-      this.cacheGC();
-      if (!resourses.includes(jsonPath)) {
-        this.loadAsset(jsonPath, () => setup(this));
-      } else {
-        // 复用
-        setup(this);
-      }
+      this.loadStageAsset(figureUuid, setup);
     } catch (error) {
       console.error('Live2d Module err: ' + error);
-      Live2D.isAvailable = false;
     }
   }
 
@@ -1424,6 +1449,7 @@ export default class PixiStage {
         resolve();
       };
 
+      // 资源加载失败或尺寸通知缺失时也要结束等待，避免参考尺寸查询永久挂起。
       timeoutId = window.setTimeout(resolveAndCleanup, timeoutMs);
       waiters.add(resolveAndCleanup);
     });
@@ -1442,18 +1468,26 @@ export default class PixiStage {
    * @param key
    */
   public removeStageObjectByKey(key: string) {
+    // 退场动画会先把原立绘改名为 *-off 再调用本方法释放原槽位，因此记录需无条件按原 key 清理。
+    const recordIndex = this.live2dFigureRecorder.findIndex((e) => e.target === key);
+    if (recordIndex >= 0) {
+      this.live2dFigureRecorder.splice(recordIndex, 1);
+    }
+    this.currentMouthValues.delete(key);
     const indexFig = this.figureObjects.findIndex((e) => e.key === key);
     const indexBg = this.backgroundObjects.findIndex((e) => e.key === key);
     if (indexFig >= 0) {
       const bgSprite = this.figureObjects[indexFig];
       if (bgSprite.pixiContainer)
         for (const element of bgSprite.pixiContainer.children) {
-          element.destroy();
+          element.destroy({ children: true });
         }
       if (bgSprite.pixiContainer) {
         bgSprite.pixiContainer.destroy();
         this.figureContainer.removeChild(bgSprite.pixiContainer);
       }
+      bgSprite.releaseInstance?.();
+      this.assets.release(bgSprite.uuid);
       bgSprite.pixiContainer = null;
       this.figureObjects.splice(indexFig, 1);
       this.notifyTargetReferenceBoxChanged(key);
@@ -1462,12 +1496,14 @@ export default class PixiStage {
       const bgSprite = this.backgroundObjects[indexBg];
       if (bgSprite.pixiContainer)
         for (const element of bgSprite.pixiContainer.children) {
-          element.destroy();
+          element.destroy({ children: true });
         }
       if (bgSprite.pixiContainer) {
         bgSprite.pixiContainer.destroy();
         this.backgroundContainer.removeChild(bgSprite.pixiContainer);
       }
+      bgSprite.releaseInstance?.();
+      this.assets.release(bgSprite.uuid);
       bgSprite.pixiContainer = null;
       this.backgroundObjects.splice(indexBg, 1);
       this.notifyTargetReferenceBoxChanged(key);
@@ -1484,10 +1520,6 @@ export default class PixiStage {
     // updateCurrentEffects(newEffects);
   }
 
-  public cacheGC() {
-    PIXI.utils.clearTextureCache();
-  }
-
   public getExtName(url: string) {
     return (url.split(/[?#]/)[0].split('.').pop() ?? 'png').toLowerCase();
   }
@@ -1496,15 +1528,33 @@ export default class PixiStage {
     return stageStateManager.getViewStageState().figureMetaData[key];
   }
 
-  public loadAsset(url: string, callback: () => void, name?: string) {
-    /**
-     * Loader 复用疑似有问题，转而采用先前的单独方式
-     */
-    this.loadQueue.unshift({ url, callback, name });
-    /**
-     * 尝试启动加载
-     */
-    this.callLoader();
+  public loadStageAsset(stageUuid: string, setup: () => void | Promise<void>, request?: ResourceRequest) {
+    const object = this.getStageObjByUuid(stageUuid);
+    if (!object) return;
+    request ??= {
+      url: object.sourceUrl,
+      kind: object.sourceType === 'live2d' || object.sourceType === 'spine' ? object.sourceType : 'texture',
+    };
+    this.assets.retain(stageUuid, request);
+    // 模型实例初始化尚未结束时，即使舞台对象退场，也不能销毁 SDK 正在使用的纹理。
+    const pendingOwner = `${stageUuid}:pending:${uuid()}`;
+    this.assets.retain(pendingOwner, request);
+    const mount = () => (this.getStageObjByUuid(stageUuid) ? setup() : undefined);
+    try {
+      const operation =
+        this.assets.getReady(request) !== undefined
+          ? Promise.resolve(mount())
+          : this.assets
+              .ensureReady(request)
+              .catch(() => this.assets.ensureReady(request!))
+              .then(mount);
+      void operation
+        .catch((error) => logger.warn(`舞台资源加载失败：${request!.url}`, error))
+        .finally(() => this.assets.release(pendingOwner));
+    } catch (error) {
+      this.assets.release(pendingOwner);
+      logger.warn(`舞台资源挂载失败：${request.url}`, error);
+    }
   }
 
   private updateL2dMotionByKey(target: string, motion: string) {
@@ -1551,37 +1601,6 @@ export default class PixiStage {
 
     for (const resolve of [...waiters]) {
       resolve();
-    }
-  }
-
-  private callLoader() {
-    if (!this.assetLoader.loading) {
-      const front = this.loadQueue.shift();
-      if (front) {
-        try {
-          if (this.assetLoader.resources[front.url]) {
-            front.callback();
-            this.callLoader();
-          } else {
-            if (front.name) {
-              this.assetLoader.add(front.name, front.url).load(() => {
-                front.callback();
-                this.callLoader();
-              });
-            } else {
-              this.assetLoader.add(front.url).load(() => {
-                front.callback();
-                this.callLoader();
-              });
-            }
-          }
-        } catch (error) {
-          logger.fatal('PIXI Loader 故障', error);
-          front.callback();
-          // this.assetLoader.reset(); // 暂时先不用重置
-          this.callLoader();
-        }
-      }
     }
   }
 
@@ -1743,16 +1762,6 @@ export default class PixiStage {
       container.addChild(childContainer);
     } catch (error) {
       console.error('设置容器初始位置失败:', error);
-    }
-  }
-
-  private async initialize() {
-    // 动态加载 figureCash
-    try {
-      const { figureCash } = await import('@/Core/gameScripts/vocal/conentsCash');
-      this.figureCash = figureCash;
-    } catch (error) {
-      console.error('Failed to load figureCash:', error);
     }
   }
 
