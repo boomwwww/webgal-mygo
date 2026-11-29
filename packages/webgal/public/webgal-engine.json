@@ -4,7 +4,7 @@
   "name": "WebGAL MyGO",
   "version": "3.2.1",
   "type": "custom",
-  "webgalVersion": "4.6.4",
+  "webgalVersion": "4.6.7",
   "description": "MyGO专版引擎",
   "descriptions": {
     "en": "A web Visual Novel engine made exclusively for MyGO",
